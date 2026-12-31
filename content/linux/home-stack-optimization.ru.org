@@ -1,0 +1,368 @@
+#+title: Как я оптимизировал весь свой домашний стек через Gemini Neon
+#+author: Олег Вещин
+#+date: 2026-12-31
+#+draft: false
+#+summary: Перестройка домашней хоумлабы: пять дисков на Arch Linux (SMR, bcache, Btrfs, mergerfs), чистка системы, сервер, OpenWrt-роутер и игры на диване через Sunshine.
+#+tags[]: linux
+#+tags[]: arch
+#+tags[]: hyprland
+#+tags[]: homelab
+#+tags[]: openwrt
+#+tags[]: gaming
+
+* Введение
+
+Я сижу на линуксе уже лет 8, в начале с переменным успехом, потом много лет провел в тюрьме дуалбута. У меня был медовый месяц с федорой, жесткая реальность с убунтой, а теперь я использую арч бтв.
+
+Последние года три я пересел на линукс фуллтайм и отказался от винды во всем, что можно и нельзя. Перепробовал просто тонны софта, и закономерно моя система и домашний стек превратились в адский свинарник.
+
+#+CAPTION: veschin@desktop
+[[file:/linux/home-stack/meme-svinarnik.jpg]]
+
+Не сказать что я не пытался улучшить ситуацию: лучшие китайские гномики трудились в шахтах моего железа, но, как показала практика, они больше ломали, чем помогали.
+
+#+CAPTION: UNIX-гномики. На смене
+[[file:/linux/home-stack/meme-gnomiki.jpg]]
+
+И вот когда я уже ни во что не верил и ничего не ждал, на меня, как на Энди Дюфрейна, полился спасительный +золотой+ дождь в лице Gemini Neon.
+
+#+CAPTION: гугловая параша смывает с меня китайский запах
+[[file:/linux/home-stack/meme-shawshank.jpg]]
+
+Да, у этой модели много проблем, но чего у нее не отнять - хорошо поставленную задачу она выполнит с высокой инженерной экспертизой. Итак, хватит прелюдий, давайте поговорим про мой стек.
+
+Моя домашняя хоумлаба состоит из четырех устройств:
+
+| Название        | OS           | CPU             | RAM, ГБ | Накопитель   | Объем, ГБ | Контент                          |
+|-----------------+--------------+-----------------+---------+--------------+-----------+----------------------------------|
+| Десктоп         | Arch Linux   | Ryzen 7 9800X3D |    32,0 | NVMe, SSD, HDD |     6 000 | Работа, игры, локальные модели   |
+| Домашний сервер | Ubuntu 24.04 | Ryzen 7 5700U   |    32,0 | NVMe         |     1 000 | Кино, фото, домашние сервисы     |
+| Роутер          | OpenWrt      | MT7981B         |    0,24 | Flash        |      0,13 | Выборочный VPN и локальная сеть  |
+| ТВ-приставка    | Android TV   | Amlogic S905X4  |     4,0 | eMMC         |      32,0 | Стриминг игр и кино на телевизор |
+
+* Глава 1. Десктоп
+
+** Я думал, у меня насрано в систему хранения...
+
+А оказалось, что у меня не просто насрано, а еще скоро сдохнет мой основной диск. Знакомьтесь, вот они слева направо:
+
+#+CAPTION: lsblk
+[[file:/linux/home-stack/meme-bts.jpg]]
+
+| Накопитель   | Тип          | Объем, ГиБ | Что лежало до переезда                                      |
+|--------------+--------------+------------+-------------------------------------------------------------|
+| Samsung 980  | NVMe         |        477 | Старая система, резервные остатки                           |
+| Patriot P300 | NVMe         |        954 | Корневая Btrfs в одном пуле с SATA SSD, игры                |
+| Patriot P220 | SATA SSD     |      1 908 | Второй диск общего Btrfs-пула, Docker, модели, записи экрана |
+| WDC WD20SPZX | SATA HDD SMR |      1 863 | Старая файлопомойка с Windows и пустой раздел               |
+| Kingston     | SATA SSD     |        447 | Отдельная Windows 11                                        |
+| *Итого*      |              |    *5 649* |                                                             |
+
+Проблемы:
+- *Корневая Btrfs тормозила из-за смешанного пула.* Быстрый NVMe и SATA SSD были склеены в один пул Btrfs, и метаданные корня попадали на SATA.
+- *Хаос на дисках.* Игры, Docker, модели и старые архивы лежали вперемешку без понятной схемы и без бэкапов.
+- *Двухтерабайтный HDD валялся без дела* - при обычной записи скорость была очень низкой. Выкинуть жалко, а пользоваться невозможно. Давайте, подсказывайте +блять+. Причина - запись *SMR* (Shingled Magnetic Recording)[fn:smr]: дорожки на пластине частично перекрывают друг друга, поэтому при перезаписи мелкого файла диску приходится переписывать целую зону.
+
+#+CAPTION: Давайте, подсказывайте
+[[file:/linux/home-stack/meme-pasha-technik.jpg]]
+
+*** Что сделали
+
+Развели все пять дисков по типу нагрузки, а медленный SMR-диск ускорили связкой из трех инструментов:
+
+#+CAPTION: Поток данных между SSD, кэшем bcache и SMR HDD
+[[file:/linux/home-stack/storage-flow.svg]]
+
+- *bcache*[fn:bcache] - встроенный в ядро кэш на 64 ГБ на SATA SSD в режиме =writeback= с порогом =sequential_cutoff=4M=. Мелкие записи падают на SSD, а на HDD сбрасываются крупными блоками. Поверх =/dev/bcache0= лежит Btrfs со сжатием =zstd:9=.
+- *mergerfs*[fn:mergerfs] - объединяет горячий каталог на SSD и холодный на HDD в один каталог =/mnt/pool=. Новые файлы всегда пишутся на SSD, а ночной таймер переносит на HDD все старше 30 дней и крупнее 10 МБ.
+- *restic*[fn:restic] и *hd-idle* - ежедневный зашифрованный бэкап в 03:30 на HDD с хранением 14 дневных, 4 недельных и 3 месячных снимков, плюс парковка шпинделя HDD через 10 минут простоя.
+
+#+begin_src bash
+# Создание bcache (64 ГБ кэш на SSD + раздел на HDD) и Btrfs zstd:9
+sudo make-bcache -C /dev/sdX2 -B /dev/sdY3 --discard --writeback
+sudo mkfs.btrfs -L STORAGE /dev/bcache0
+
+# /etc/fstab: диски и пул mergerfs
+UUID=<STORAGE-UUID> /mnt/storage  btrfs rw,compress=zstd:9,noatime,nofail 0 0
+UUID=<SSD-UUID>     /mnt/ssd-tier btrfs rw,compress=zstd:1,ssd,discard=async,noatime,nofail 0 0
+/mnt/ssd-tier/pool:/mnt/storage/cold-tier /mnt/pool fuse.mergerfs category.create=ff,moveonenospc=true,minfreespace=20G,allow_other,use_ino,nofail,x-systemd.requires-mounts-for=/mnt/ssd-tier,x-systemd.requires-mounts-for=/mnt/storage 0 0
+#+end_src
+
+*** Бенчмарк
+
+Ядро Linux =7.3.9-arch1-1=. Запись проверяли переносом 225 ГБ архива через =rsync=, чтение - на холодном блоке 128 МБ с HDD и горячем блоке 60 МБ из SSD-кэша:
+
+| Сценарий                     | Скорость, МБ/с |
+|------------------------------+----------------|
+| Запись архива на =bcache0=   |          117,1 |
+| Холодное чтение с HDD        |          113,3 |
+| Горячее чтение из SSD-кэша   |          489,9 |
+
+На горячих данных чтение с HDD ускорилось в 4,3 раза, счетчики ошибок Btrfs остались на нуле.
+
+| Сжатие                          | Инструмент | Исходно, ГБ | На диске, ГБ | Доля, % |
+|---------------------------------+------------+-------------+--------------+---------|
+| Btrfs =zstd:9=, все файлы       | =compsize= |       283,0 |        266,0 |      93 |
+| Btrfs =zstd:9=, сжимаемая часть | =compsize= |        26,0 |          9,1 |      34 |
+| Первый снимок бэкапа            | =restic=   |        46,5 |         24,3 |      52 |
+
+После переезда смешанный Btrfs-пул убрали, метаданные корня целиком на NVMe:
+
+| Накопитель   | Точка монтирования | Файловая система         | Роль                                            |
+|--------------+--------------------+--------------------------+-------------------------------------------------|
+| Samsung 980  | =/=                | Btrfs =zstd:1=           | Arch Linux, =/home=, =snapper=, UEFI =/boot=    |
+| Patriot P220 | =/mnt/ssd-tier=    | Btrfs =zstd:1=           | Docker, Ollama, работа, горячий слой, кэш 64 ГБ |
+| Patriot P300 | =/mnt/games=       | Btrfs =zstd:1=           | Steam, PortProton и игры                        |
+| WDC WD20SPZX | =/mnt/storage=     | Btrfs =zstd:9= + =bcache0= | Бэкапы =restic= и холодный архив              |
+| Kingston     | не монтируется     | NTFS                     | Отдельная Windows 11                            |
+
+** Я думал, что у меня насрано в систему...
+
+Вы не поверите, так и есть. У меня килотонны пакетного мусора.
+
+| Что нашли                                           | Сколько                                 | Комментарий                          |
+|-----------------------------------------------------+-----------------------------------------+--------------------------------------|
+| Кэш пакетов =pacman=                                | 44 ГБ                                   | О Х У Е Т Ь                          |
+| Пакеты =haskell-*=                                  | 55 шт.                                  | Куда столько? Я им даже не пользуюсь |
+| Отладочные и осиротевшие пакеты (=*-debug=, orphans) | десятками                               | Ну, ок                               |
+| Ненужный софт и мертвый автозапуск                  | 4 пункта автозапуска, старые IDE и браузеры |                                  |
+
+#+CAPTION: pacman -Qdt
+[[file:/linux/home-stack/meme-tinkov.jpg]]
+
+*** Что сделали
+
+- Обрезали кэш =pacman= и включили автоочистку через =paccache.timer=.
+- Снесли неиспользуемый софт, отладочные пакеты и сирот, а пакеты Haskell заменили одним статическим бинарником =shellcheck=.
+- Удалили 5 старых рантаймов Flatpak, сократив каталог с 9,7 ГБ до 8,8 ГБ, и включили глобальный Wayland-override.
+- Вынесли =/usr/bin= перед =linuxbrew= в =PATH=, чтобы Homebrew не подменял системный =python3=.
+
+*** Системный тюнинг
+
+- *Есть более крутой движок, чтобы гонять Docker:* =crun=[fn:crun] вместо =runc=. Написан на C вместо Go и расходует меньше памяти.
+- *Есть способ эффективнее использовать оперативку:* =zram=[fn:zram] на 16 ГБ со сжатием =zstd= в паре с =systemd-oomd=. Коэффициент сжатия вырос с 2,28x до 2,63x, а потекший процесс теперь прибивается до зависания системы.
+- *Можно намутить прикольное с планированием процессов в ядре:* =scx_lavd= на базе =sched_ext=[fn:sched-ext] - eBPF-планировщик, который меняется на лету и держит плавный десктоп под нагрузкой.
+- *Чтобы видеокарта и USB не толкались на одном ядре:* прерывание NVIDIA прибито к =CPU 2=, USB xHCI - к =CPU 4=.
+- *Чтобы работал Secure Boot с Windows 11 и спокойно обновлялся Arch:* два pacman-хука подписывают =vmlinuz= и =systemd-boot= локальным MOK-ключом, а =systemd-boot-update.service= замаскирован.
+
+** Я думал, что у меня руки из жопы и я плохо настроил Steam Big Picture...
+
+Так и есть...
+
+Я годами считал, что это неизлечимая болезнь Linux: после открытия Big Picture или оверлея Steam была задержка секунд 10-15. Самое странное, что звук работал нормально, а картинка ебануто лагала просто.
+
+Оказалось, это были родовые травмы конфига Hyprland. С древних времен X11 в переменные окружения пролезли четыре переменные NVIDIA, которые я забыл стереть:
+
+#+begin_src text
+__GL_SYNC_DISPLAY_DEVICE
+__GL_GSYNC_ALLOWED
+__GL_VRR_ALLOWED
+GBM_BACKEND
+#+end_src
+
+Под Wayland они не нужны, а встроенному браузеру Steam (=steamwebhelper=) они ломали аппаратный рендер. Я их убрал, перезапустил сессию - и все стало работать нормально. Русская община, обратите внимание.
+
+#+CAPTION: обратили
+[[file:/linux/home-stack/meme-obshchina.jpg]]
+
+* Глава 2. Сервер
+
+** Я не знаю, что у меня на сервере...
+
+На домашнем сервере работают стек для просмотра кино, своя фотомедиатека и еще пачка захощенных сервисов - всего 23 контейнера на одном терабайтном NVMe.
+
+#+CAPTION: veschin@server
+[[file:/linux/home-stack/meme-server.png]]
+
+Проблемы:
+- *Куда-то исчезало место на диске.* Почти 400 ГБ занимали забытые торренты и корзина. Виноваты жесткие ссылки (=hardlink=): один файл на диске числится сразу и в загрузках, и в медиатеке, поэтому удаление фильма не освобождало место. Часть сервисов к тому же гоняла временные файлы через диск, стачивая ресурс единственного SSD.
+- *У контейнеров не было лимитов ОЗУ* - один прожорливый сервис мог положить весь сервер.
+- *Не было бэкапов за пределами сервера.* Умрет один NVMe - пропадет вообще все.
+- *Защита сервера.* Про фаервол UFW я вообще узнал впервые, когда Neon его настроил - теперь сервер закрыт от того, чтобы мне его долбили снаружи. Ура, победа.
+
+#+CAPTION: ufw enable
+[[file:/linux/home-stack/meme-pobeda.jpg]]
+
+*** Что сделали
+
+- Вычистили весь файловый мусор и автоматизировали уборку.
+- Вынесли временные каталоги и кэш транскодирования видео в *tmpfs*[fn:tmpfs] - виртуальный диск в оперативке, чтобы не жечь ресурс SSD.
+- Включили аппаратное транскодирование видео через встроенную графику (*VAAPI*).
+- Затюнили сервисы по лимитам ОЗУ.
+- Повесили SMART-алерты в Telegram: мой NVMe умеет отдавать телеметрию, поэтому о деградации диска я узнаю заранее.
+- Подняли ночные зашифрованные бэкапы через =restic= с сервера на двухтерабайтный HDD в десктопе.
+
+* Глава 3. Роутер
+
+** Роутер настраивать просто невозможно...
+
+Это каждый раз анальная боль: любая правка - это рестарт, рестарт - это падение VPN, падение VPN - отваливаются нейронки, и я просто сижу, как обезьяна, смотрю на черный монолит из "Космической одиссеи" Стэнли Кубрика.
+
+#+CAPTION: и че? и где?
+[[file:/linux/home-stack/meme-kubrick-monolith.jpg]]
+
+Железа там, можно сказать, нет: бюджетная коробочка на OpenWrt на два ядра и +2 гига+ 240 МБ оперативки, поверх которой работает выборочный VPN-маршрутизатор. Сейчас это =Passwall2= и =sing-box=, раньше стояли другие.
+
+#+CAPTION: veschin@router
+[[file:/linux/home-stack/meme-2yadra.jpg]]
+
+На этом фоне вылезла пачка проблем:
+
+- *Процессор захлебывался под нагрузкой.* Стоило каналу разогнаться выше 230 Мбит/с - роутер упирался в потолок, Wi-Fi-чип уходил в перезагрузку, а ТВ-приставка теряла связь.
+- *Памяти впритык.* Любой жирный список правил маршрутизации грозил положить роутер по нехватке ОЗУ (OOM).
+- *Конфликт правил.* Нужно было развести трафик так, чтобы софт не конфликтовал между собой: какому-то софту нужны жесткие обходы, а какому-то хватает прямого доступа.
+
+*** Что сделали
+
+Провели бесчисленное количество времени в дебаге и постепенных правках. Перезагрузили роутер раз 20. Я чуть не сошел с ума.
+
+Стали копать глубже - и нашлись два реальных виновника:
+1. *Steam во время скачивания дудосил роутер.* Трафик загрузок прогонялся через VPN-процесс =sing-box= и полностью забивал процессор.
+2. *Оказалось, давно Claude (нейронка) добавил мне шейпер =CAKE= из SQM*[fn:cake], который на этом слабом процессоре просто зарезал ширину канала вдвое. Это тильт.
+
+#+CAPTION: кто такой похуй проебали
+[[file:/linux/home-stack/meme-tilt.jpg]]
+
+Исправления:
+- вывели трафик Steam напрямую на уровне ядра через =ipset=, мимо VPN;
+- выключили =CAKE=;
+- добавили =zram-swap= от вылетов по памяти;
+- разнесли прерывания Wi-Fi и Ethernet на два ядра;
+- закрыли утечки DNS.
+
+Скорость по каналу выросла до 572 Мбит/с, перезагрузки Wi-Fi прекратились. Сейчас все работает нормально.
+
+* Глава 4. ТВ-приставка
+
+** Хочется играть на диване
+
+Хочется сидя на диване просто включить контроллер и начать играть. Я уже несколько раз пробовал настроить Sunshine и клиенты для него (Artemis на Android TV) - это ужасный процесс, который невозможно делать с пульта. Благо сейчас можно просто подключиться через ADB из нейросети и все настроить качественно.
+
+#+CAPTION: часть дивана, часть дивана
+[[file:/linux/home-stack/meme-couch.jpg]]
+
+#+CAPTION: Видеопоток на ТВ и прямое подключение DualSense к ПК
+[[file:/linux/home-stack/tv-streaming.svg]]
+
+Параметры стрима:
+- кодек H.264, однопроходный =NVENC P1= со =Spatial AQ=;
+- целевой битрейт 73,5 Мбит/с, фактический поток 68,8 Мбит/с;
+- стабильные 60 FPS;
+- задержка по 5 ГГц Wi-Fi 2,3 мс при 0% потерь.
+
+Работает заебись, мне нравится.
+
+*** Геймпады
+
+Раньше, когда пробовал подключить DualSense на Linux, все лагало и отваливалось - я решил, что это Linux и надо затерпеть жестко. Оказалось все прозаичнее: внешний USB-свисток был говеный. Пришлось расчехлить коробку с материнской платой, достать штатную антенну и переехать на встроенный контроллер =RTL8852CU= - геймпады наконец зафурычили:
+
+| Адаптер Bluetooth                        | Пиковая задержка, мс | Частота опроса, Гц |
+|------------------------------------------+----------------------+--------------------|
+| Внешний USB-свисток (RTL8761BU)          |              1 588,0 |                  - |
+| Встроенный контроллер с антенной (RTL8852CU) |                  2,7 |                366 |
+
+Второй DualSense не хотел цепляться во время игры, пока активен первый. Ядро по умолчанию открывает окно сканирования =Page Scan= всего на 0,88% времени, и поток первого контроллера его забивает. Опция =FastConnectable=true= на чипах Realtek ситуацию только ухудшает и ломает входящие подключения. Выключили =FastConnectable= и тремя строками в =/etc/bluetooth/main.conf= расширили стандартное окно сканирования в 16 раз, до 14,1%:
+
+#+begin_src ini
+# /etc/bluetooth/main.conf
+[General]
+FastConnectable = false
+
+[BR]
+PageScanType=0
+PageScanInterval=512
+PageScanWindow=72
+#+end_src
+
+*** Экраны и фокус в Hyprland
+
+С Sunshine обычные настройки Hyprland для игры за монитором конфликтуют с его управлением экранами и фокусом. Neon развел это отдельно:
+- скрипт виртуального экрана =SUNSHINE-TV= на 120 Гц, который создается при старте стрима и удаляется при остановке;
+- Lua-обработчик в =hyprland.lua=, который переносит игру на ТВ только при открытом Steam Big Picture;
+- сессионный слушатель фокуса на 6,6 МБ ОЗУ, который возвращает фокус на =SUNSHINE-TV= при нажатии кнопки на DualSense.
+
+#+begin_export html
+<details>
+<summary>Конфиги: sunshine.conf, скрипт виртуального экрана и Lua-роутер для Hyprland 0.57+</summary>
+
+<p><strong>~/.config/sunshine/sunshine.conf</strong></p>
+<pre><code>capture = wlr
+output_name = SUNSHINE-TV
+encoder = nvenc
+nvenc_preset = 1
+nvenc_twopass = disabled
+nvenc_spatial_aq = enabled
+nvenc_realtime_hags = enabled
+hevc_mode = 1
+av1_mode = 1
+fec_percentage = 5
+controller = disabled
+global_prep_cmd = [{"do":"/usr/local/bin/sunshine-hypr-display.sh start","undo":"/usr/local/bin/sunshine-hypr-display.sh stop"}]</code></pre>
+
+<p><strong>/usr/local/bin/sunshine-hypr-display.sh</strong></p>
+<pre><code>#!/usr/bin/env bash
+set -euo pipefail
+export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls -t /run/user/$(id -u)/hypr/ 2>/dev/null | head -n 1 || true)}"
+[[ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]] || exit 0
+VOUT="SUNSHINE-TV"
+PRIMARY="&lt;PRIMARY-MONITOR&gt;"
+W="${SUNSHINE_CLIENT_WIDTH:-1920}"
+H="${SUNSHINE_CLIENT_HEIGHT:-1080}"
+VFPS=$(( ${SUNSHINE_CLIENT_FPS:-60} * 2 )); (( VFPS > 120 )) && VFPS=120
+case "${1:-}" in
+  start)
+    hyprctl monitors -j | grep -q "\"name\": \"$VOUT\"" || { hyprctl output create headless "$VOUT" >/dev/null; sleep 0.25; }
+    hyprctl eval "hl.monitor({ output = '${VOUT}', mode = '${W}x${H}@${VFPS}', position = '5000x0', scale = 1 })" >/dev/null
+    hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = '${VOUT}' }))" >/dev/null 2>&1 || true ;;
+  stop)
+    if hyprctl monitors -j | grep -q "\"name\": \"$VOUT\""; then
+      hyprctl eval "hl.dispatch(hl.dsp.focus({ monitor = '${PRIMARY}' }))" >/dev/null 2>&1 || true
+      hyprctl output remove "$VOUT" >/dev/null 2>&1 || true
+    fi ;;
+esac</code></pre>
+
+<p><strong>~/.config/hypr/hyprland.lua</strong></p>
+<pre><code>local function is_big_picture(w)
+    return w ~= nil and w.mapped and (w.title or ""):lower():find("big picture", 1, true) ~= nil
+end
+local function is_game_window(w)
+    if not w then return false end
+    local c, ic = (w.class or ""):lower(), (w.initial_class or ""):lower()
+    return c:find("steam_app_", 1, true) ~= nil or ic:find("steam_app_", 1, true) ~= nil
+        or c:sub(-4) == ".exe" or ic:sub(-4) == ".exe"
+end
+local function find_big_picture()
+    for _, w in ipairs(hl.get_windows()) do if is_big_picture(w) then return w end end
+end
+local function place_fullscreen(addr, ws_id)
+    local sel = "address:" .. addr
+    hl.dispatch(hl.dsp.window.move({ window = sel, workspace = tostring(ws_id), follow = true }))
+    hl.dispatch(hl.dsp.window.fullscreen({ window = sel, mode = "fullscreen", action = "set" }))
+    hl.dispatch(hl.dsp.focus({ window = sel }))
+end
+local function route_tv(w)
+    if not w or not w.mapped then return end
+    local tv = hl.get_monitor("SUNSHINE-TV")
+    if is_big_picture(w) then
+        if tv and tv.active_workspace then place_fullscreen(w.address, tv.active_workspace.id) end
+        return
+    end
+    if not is_game_window(w) then return end
+    local bp = find_big_picture(); if not bp then return end
+    local ws = (tv and tv.active_workspace and tv.active_workspace.id) or (bp.workspace and bp.workspace.id)
+    if ws then place_fullscreen(w.address, ws) end
+end
+hl.on("window.open", route_tv)
+hl.on("window.title", function(w) if is_big_picture(w) then route_tv(w) end end)</code></pre>
+</details>
+#+end_export
+
+[fn:smr] [[https://en.wikipedia.org/wiki/Shingled_magnetic_recording][Shingled Magnetic Recording (SMR) - Wikipedia]]
+[fn:bcache] [[https://docs.kernel.org/admin-guide/bcache.html][A block layer cache (bcache) - Linux Kernel Documentation]]
+[fn:mergerfs] [[https://github.com/trapexit/mergerfs][mergerfs - featureful union filesystem]]
+[fn:restic] [[https://restic.readthedocs.io/][restic - Documentation]]
+[fn:crun] [[https://github.com/containers/crun][crun - fast and lightweight OCI runtime]]
+[fn:zram] [[https://docs.kernel.org/admin-guide/blockdev/zram.html][zram: Compressed RAM-based block devices - Linux Kernel Documentation]]
+[fn:sched-ext] [[https://docs.kernel.org/scheduler/sched-ext.html][Extensible Scheduler Class (sched_ext) - Linux Kernel Documentation]]
+[fn:tmpfs] [[https://docs.kernel.org/filesystems/tmpfs.html][Tmpfs - Linux Kernel Documentation]]
+[fn:cake] [[https://www.bufferbloat.net/projects/codel/wiki/Cake/][CAKE - Common Applications Kept Enhanced]]

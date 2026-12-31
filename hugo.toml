@@ -9,6 +9,7 @@ description = "Блог про Emacs, Doom Emacs, Linux, Lisp и функцио�
 keywords = ["emacs", "doom emacs", "linux", "lisp", "clojure", "clojurescript"]
 images = ["/clojurescript.png"]
 DateFormat = "2 January 2006"
+defaultTheme = "light"
 mainSections = ["posts", "magnum-opus", "linux"]
 ShowToc = true
 TocOpen = true
